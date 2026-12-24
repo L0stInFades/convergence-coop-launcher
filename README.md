@@ -73,7 +73,7 @@
 
 ## 从源码构建
 
-需要 Rust 的 `x86_64-pc-windows-gnu` 工具链，并且 `PATH` 里有 MinGW-w64（`gcc`、`windres`）和 LLVM 的 `ld.lld`：
+需要 Rust 的 `x86_64-pc-windows-gnu` 工具链，并且 `PATH` 里有 MinGW-w64（`gcc`、`windres`）和 LLVM 的 `ld.lld`。源码所在的路径不能有空格，否则 `gcc` 把参数交给 `ld.lld` 时会拆错：
 
 ```
 cargo build --release
@@ -105,4 +105,4 @@ A single native EXE that starts ELDEN RING with **The Convergence** and **Seamle
 - Optional [ERSS](https://www.patreon.com/posts/125972766) support (DLSS / FSR / XeSS and frame generation), off by default. Download it yourself; the launcher recognises the archive and has me3 load it last, as an optional native.
 - Contains no mods, game files or translations, and makes no network connections.
 
-Build with the `x86_64-pc-windows-gnu` Rust toolchain, MinGW-w64 and LLVM's `ld.lld` on `PATH`: `cargo build --release`. Unofficial; not affiliated with FromSoftware, Bandai Namco or the mod authors.
+Build with the `x86_64-pc-windows-gnu` Rust toolchain, MinGW-w64 and LLVM's `ld.lld` on `PATH`, from a path without spaces: `cargo build --release`. Unofficial; not affiliated with FromSoftware, Bandai Namco or the mod authors.
