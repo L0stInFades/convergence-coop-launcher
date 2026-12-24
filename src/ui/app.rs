@@ -35,7 +35,8 @@ use super::{
     render::{Frame, Gpu, Title},
 };
 use crate::engine::{
-    self, Act, CONVERGENCE_PAGE, Event, Fault, Glance, Host, Mode, Request, Risk, Stage, Waived,
+    self, Act, CONVERGENCE_PAGE, Event, Fault, Glance, Host, Mode, Request, Risk, SEAMLESS_PAGE, Stage,
+    Waived,
     baseline::{Baseline, Depth, Meter},
     config::{Settings, password_char},
     erss::{self, Download, Installed, Standing},
@@ -172,6 +173,7 @@ struct Notice {
 
 #[derive(Default)]
 struct Form {
+    /// Absent without Seamless Co-op, which playing alone does not take.
     settings: Option<Settings>,
     password: String,
     caret: usize,
@@ -662,7 +664,7 @@ impl App {
                     None => {
                         if let Some(index) = self.under(x, y) {
                             self.cursor = index;
-                            if self.view == View::Form && index == PASSWORD {
+                            if self.typing() {
                                 self.form.caret = self.form.password.len();
                                 self.form.touched = Some(Instant::now());
                             } else {
@@ -674,11 +676,21 @@ impl App {
             }
             Input::Key(key) => self.key(key),
             Input::Char(c) => {
-                if self.view == View::Form && self.cursor == PASSWORD {
+                if self.typing() {
                     self.type_char(c);
                 }
             }
         }
+    }
+
+    /// Whether keys go into the password field.
+    fn typing(&self) -> bool {
+        self.view == View::Form && self.cursor == PASSWORD && self.form.settings.is_some()
+    }
+
+    /// Whether a row of the form is about Seamless Co-op while there is none.
+    fn moot(&self, row: usize) -> bool {
+        self.form.settings.is_none() && (row < ERSS || row == MORE)
     }
 
     fn under(&self, x: f32, y: f32) -> Option<usize> {
@@ -687,11 +699,12 @@ impl App {
 
     fn key(&mut self, key: VIRTUAL_KEY) {
         let count = self.slots();
-        let typing = self.view == View::Form && self.cursor == PASSWORD;
+        let typing = self.typing();
         if typing && self.edit_key(key) {
             return;
         }
         let on_switch = self.view == View::Form
+            && !self.moot(self.cursor)
             && match self.cursor {
                 ERSS => matches!(self.form.erss, Standing::On(_) | Standing::Off(_)),
                 row => (1..ERSS).contains(&row),
@@ -730,6 +743,7 @@ impl App {
                     self.act(act.clone());
                 }
             }
+            (View::Form, row) if self.moot(row) => win::shell_open(SEAMLESS_PAGE),
             (View::Form, ERSS) => self.turn_erss(),
             (View::Form, row @ (PLACE | MORE)) => {
                 if self.close_form()
@@ -1015,30 +1029,29 @@ impl App {
 
     fn open_form(&mut self) {
         let Some(host) = &self.host else { return };
-        match host.settings() {
-            Ok(settings) => {
-                let password = settings.get("cooppassword").unwrap_or_default().to_owned();
-                self.form = Form {
-                    caret: password.len(),
-                    password,
-                    settings: Some(settings),
-                    touched: Some(Instant::now()),
-                    dirty: false,
-                    erss: host.erss(),
-                };
-                self.show(View::Form);
-            }
+        let settings = match host.settings() {
+            Ok(settings) => Some(settings),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
                 let body =
                     format!("{}\\SeamlessCoop\\ersc_settings.ini\n{}", host.root.display(), win::reason(&e));
-                let mut fault =
-                    Fault::new("读不到联机设置", body).choice("打开文件夹", Act::Open(host.root.clone()));
-                if !self.places.pinned(&host.root) {
-                    fault = fault.choice("换个位置", Act::Browse);
-                }
-                self.tell(fault.choice("返回", Act::Back), true);
+                let fault = Fault::new("读不到联机设置", body)
+                    .choice("打开文件夹", Act::Open(host.root.clone()))
+                    .choice("返回", Act::Back);
+                return self.tell(fault, true);
             }
-        }
+        };
+        let password = settings.as_ref().and_then(|settings| settings.get("cooppassword"));
+        let password = password.unwrap_or_default().to_owned();
+        self.form = Form {
+            caret: password.len(),
+            password,
+            settings,
+            touched: Some(Instant::now()),
+            dirty: false,
+            erss: host.erss(),
+        };
+        self.show(View::Form);
     }
 
     /// Saves and goes back to the menu. If saving fails, says so and returns false.
@@ -1393,7 +1406,11 @@ impl App {
 
         let y = row_y(PASSWORD);
         p.text("联机密码", &LABEL.align(Align::Left), left, y, ink(PASSWORD));
-        self.draw_password(p, right, y, alpha);
+        if self.form.settings.is_some() {
+            self.draw_password(p, right, y, alpha);
+        } else {
+            p.text("未安装无缝联机", &PATH.align(Align::Right), right, y, DIM.fade(alpha));
+        }
 
         for (index, (key, label, _)) in SWITCHES.iter().enumerate() {
             let row = index + 1;
@@ -1431,6 +1448,7 @@ impl App {
         self.draw_choice(p, "完成", &LABEL, View::Form, DONE, alpha);
 
         let hint = match self.cursor {
+            row if self.moot(row) => "没有装无缝联机，不影响单人 · 回车打开它的下载页面",
             PASSWORD if self.form.password.is_empty() => "和朋友填一样的密码才能相遇，不能留空",
             PASSWORD => "和朋友填一样的密码才能相遇 · Ctrl+C 复制 · Ctrl+V 粘贴",
             row @ 1..ERSS => SWITCHES[row - 1].2,
@@ -1454,7 +1472,7 @@ impl App {
     fn draw_password(&self, p: &Paint, right: f32, y: f32, alpha: f32) {
         let Form { password, caret, touched, .. } = &self.form;
         let style = LABEL.align(Align::Left);
-        let editing = self.view == View::Form && self.cursor == PASSWORD;
+        let editing = self.typing();
         // Long passwords scroll so the caret stays visible.
         const ROOM: f32 = 250.0;
         let (whole, before) = (p.width(password, &style), p.width(&password[..*caret], &style));

@@ -34,7 +34,7 @@ use win::Process;
 const KEEP_SAVES: usize = 10;
 const KEEP_LOGS: usize = 10;
 pub const CONVERGENCE_PAGE: &str = "https://www.nexusmods.com/eldenring/mods/3419";
-const SEAMLESS_PAGE: &str = "https://github.com/yuiamoroll/EldenRingSeamlessCoopRelease/releases/latest";
+pub const SEAMLESS_PAGE: &str = "https://github.com/yuiamoroll/EldenRingSeamlessCoopRelease/releases/latest";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
