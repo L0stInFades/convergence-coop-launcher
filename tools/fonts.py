@@ -23,7 +23,8 @@ def used():
 
 
 def cut(source, weight, family, bold, characters, target):
-    font = instantiateVariableFont(TTFont(source), {"wght": weight})
+    # Without this, every run would change the files.
+    font = instantiateVariableFont(TTFont(source, recalcTimestamp=False), {"wght": weight})
     options = subset.Options()
     options.layout_features = ["kern"]
     options.hinting = False

@@ -176,11 +176,7 @@ fn heart(archive: &Archive) -> Option<(String, &'static str)> {
 /// Unpacks a download into the mod folder. Nothing counts as installed until
 /// all of it is there, and settings of an earlier install survive.
 pub fn install(download: &Download, root: &Path, meter: &Meter) -> io::Result<Installed> {
-    let name = match download.version {
-        Some(v) => format!("ERSS-{}.{}.{}", v[0], v[1], v[2]),
-        None => stem(&download.path),
-    };
-    let home = root.join(name);
+    let home = root.join(label(download.version).replace(' ', "-"));
     let fresh = !home.exists();
     let result = unpack(&download.path, &home, meter);
     if result.is_err() && fresh {
@@ -410,6 +406,12 @@ mod tests {
         let archive = disk.archive(r"shelf\ERSS-v6.0.0.7z", &escape);
         assert_eq!(disk.install(&archive).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(!disk.at("outside.dll").exists() && !disk.at(r"root\ERSS-6.0.0").exists());
+
+        // The mod's own folders are not to be mistaken for a place to unpack to.
+        let archive = disk.archive(r"shelf\mod.7z", &RELEASE);
+        let copy = disk.install(&archive).unwrap();
+        assert_eq!((copy.dll, copy.version), (disk.at(r"root\ERSS\ERSS.dll"), None));
+        fs::remove_dir_all(disk.at(r"root\ERSS")).unwrap();
 
         let archive = disk.archive(r"shelf\ERSS-v6.1.0.7z", &RELEASE);
         let meter = Meter::default();
