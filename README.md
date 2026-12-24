@@ -22,6 +22,21 @@
 
 在这套版本上实机跑通过：法环 1.17.2、法魂 3.0.4.1、无缝联机 2.0.3、me3 0.13.0。换了别的版本，启动器会先问你，再按你现有的文件记录一次，以后照着核对。
 
+## 导出存档
+
+主菜单里的「导出存档」，按一下就好。第一次会问存到哪里，U 盘、桌面或者任意文件夹，以后不再问。
+
+![导出存档](docs/export.webp)
+
+- **带走全部**：原版、无缝联机、法魂单人和联机，连同游戏自己留的 `.bak`，都在一个压缩包里。没有角色的空存档不带，免得还原时盖掉真的。
+- **名字就说明白了**：`法环存档 2026-12-24 22.38 褪色者 Lv128.zip`。时间是游戏最后一次存档的时刻，不是点按钮的时刻，两台电脑上谁的进度更新，看名字就知道。进度没变，再导出一次也不会多出一份。
+- **进去的和出来的都验过**：每份存档先过一遍游戏自己的校验，正好碰上游戏在写就重读，本来就坏的会照原样放进去并告诉你是哪份；写完再绕过系统缓存，从盘上逐字节读回来比对，全部一致才改成正式的文件名。快坏的、虚标容量的 U 盘，在这一步就会露馅。
+- **不碰原件**：只读取，不改动也不锁住存档，游戏开着也能导出。以前导出的文件从不覆盖。
+- **U 盘来去自如**：没插就等着，插上自动开始；中途拔了，插回来自动重来；换了盘符也认得；写完会告诉你可以拔了。
+- **快**：多个核心一起压。作者的电脑上，7 份存档共 203 MB，压成 15 MB、落盘、核对完，一共不到 0.3 秒。
+
+还原：退出游戏，把压缩包里那个数字名字的文件夹放进 `%APPDATA%\EldenRing`，压缩包里也附了一份说明。存档跟着 Steam 账号走，换了账号读不出来。
+
 ## 它替你查什么
 
 | 步骤 | 做的事 |
@@ -29,7 +44,7 @@
 | 游戏 | 从 Steam 库里找到法环；正在更新、版本对不上、被设成管理员运行，都会先说清楚。游戏已经开着就不重复启动，更不会强行关掉它 |
 | Steam | 没开就打开，等到登录完成 |
 | 文件 | 核对全部 mod 文件齐不齐、大小对不对；程序和规则文件每次都验哈希，并在启动期间锁住，不让人掉包。「校验文件」会逐字节全查一遍 |
-| 存档 | 启动前先备份，保留最近 10 份；确保法魂不会写进原版存档 |
+| 存档 | 启动前先在本机备份，保留最近 10 份；确保法魂不会写进原版存档 |
 | 注入 | 盯着 me3 的进程，直到每个 mod 的 DLL 都确实进了游戏 |
 | 进入 | 看到游戏窗口才算成功；失败时说明原因，给出日志和下一步 |
 
@@ -102,6 +117,7 @@ A single native EXE that starts ELDEN RING with **The Convergence** and **Seamle
 
 - Finds the mod by itself: next to the launcher, where it was last time (followed by NTFS file id when renamed or moved), in me3's logs, in the usual folders, and finally by sampling the NTFS file table, which takes milliseconds and never walks a folder.
 - Checks every step: game version, Steam login, hashes of everything that gets executed, a save backup, and that each mod DLL really is loaded in the game.
+- Exports every save to one ZIP with a single key press. Saves are checked against the game's own checksums, the archive is read back from the disk past the cache, and an export waits for its memory stick to be plugged in.
 - Optional [ERSS](https://www.patreon.com/posts/125972766) support (DLSS / FSR / XeSS and frame generation), off by default. Download it yourself; the launcher recognises the archive and has me3 load it last, as an optional native.
 - Contains no mods, game files or translations, and makes no network connections.
 

@@ -8,21 +8,28 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use windows::{
     Win32::{
-        Foundation::{FILETIME, HANDLE, HMODULE, HWND, LPARAM, RECT, WAIT_OBJECT_0},
+        Foundation::{FILETIME, HANDLE, HMODULE, HWND, LPARAM, RECT, SYSTEMTIME, WAIT_OBJECT_0},
         Storage::FileSystem::{
-            GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLogicalDrives, VS_FIXEDFILEINFO,
-            VerQueryValueW,
+            GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLogicalDrives,
+            GetVolumeInformationW, MOVEFILE_WRITE_THROUGH, MoveFileExW, VS_FIXEDFILEINFO, VerQueryValueW,
         },
         System::{
-            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-                TH32CS_SNAPPROCESS,
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize,
+            },
+            Diagnostics::{
+                Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE},
+                ToolHelp::{
+                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                    TH32CS_SNAPPROCESS,
+                },
             },
             ProcessStatus::{EnumProcessModulesEx, GetModuleFileNameExW, LIST_MODULES_64BIT},
             Registry::{HKEY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW},
@@ -33,11 +40,13 @@ use windows::{
                 PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW, TerminateProcess,
                 WaitForSingleObject,
             },
+            Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
         },
         UI::{
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
-                IFileOpenDialog, KF_FLAG_DEFAULT, SHGetKnownFolderPath, SIGDN_FILESYSPATH, ShellExecuteW,
+                IFileOpenDialog, ILCreateFromPathW, ILFree, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+                SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
             },
             WindowsAndMessaging::{
                 EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
@@ -293,6 +302,21 @@ pub fn shell_open(target: impl AsRef<OsStr>) {
     };
 }
 
+/// Shows a file in its folder. Explorer takes a moment to come up, so this
+/// happens aside.
+pub fn reveal(file: PathBuf) {
+    thread::spawn(move || unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() {
+            let item = ILCreateFromPathW(&HSTRING::from(&*file));
+            if !item.is_null() {
+                let _ = SHOpenFolderAndSelectItems(item, None, 0);
+                ILFree(Some(item));
+            }
+            CoUninitialize();
+        }
+    });
+}
+
 /// Lets the user point at a file of one kind, such as `*.7z`, or at a folder
 /// when no kind is given. `None` when they change their mind.
 pub fn pick(owner: HWND, title: &str, kind: Option<&str>) -> Option<PathBuf> {
@@ -328,20 +352,65 @@ unsafe fn take_path(path: PWSTR) -> PathBuf {
     }
 }
 
-/// Roots of all built-in and permanently attached drives.
-pub fn fixed_drives() -> Vec<PathBuf> {
-    const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+
+fn drives_of(kinds: &[u32]) -> Vec<PathBuf> {
     let present = unsafe { GetLogicalDrives() };
     ('A'..='Z')
         .enumerate()
         .filter(|(bit, _)| present >> bit & 1 == 1)
         .map(|(_, letter)| format!("{letter}:\\"))
-        .filter(|root| unsafe { GetDriveTypeW(&HSTRING::from(root)) } == DRIVE_FIXED)
+        .filter(|root| kinds.contains(&unsafe { GetDriveTypeW(&HSTRING::from(root)) }))
         .map(PathBuf::from)
         .collect()
 }
 
+/// Roots of all built-in and permanently attached drives.
+pub fn fixed_drives() -> Vec<PathBuf> {
+    drives_of(&[DRIVE_FIXED])
+}
+
+/// Roots of the memory sticks and cards that are plugged in.
+pub fn sticks() -> Vec<PathBuf> {
+    // A card reader keeps its letter while it is empty.
+    drives_of(&[DRIVE_REMOVABLE]).into_iter().filter(|root| volume_id(root).is_some()).collect()
+}
+
+/// Roots of everything local that can be written to.
+pub fn drives() -> Vec<PathBuf> {
+    drives_of(&[DRIVE_REMOVABLE, DRIVE_FIXED])
+}
+
+/// Whether a path leads to something that gets unplugged.
+pub fn on_a_stick(path: &Path) -> bool {
+    let Some(root) = path.ancestors().last() else { return false };
+    sticks().iter().any(|stick| stick.as_os_str().eq_ignore_ascii_case(root))
+}
+
+/// The number that a volume was given when it was formatted, and that it keeps
+/// under every letter. `None` if there is no such drive, or nothing in it.
+pub fn volume_id(path: &Path) -> Option<u32> {
+    let root = HSTRING::from(path.ancestors().last()?);
+    let (mut id, mut before) = (0, THREAD_ERROR_MODE::default());
+    unsafe {
+        // An empty drive would otherwise ask for a disk, in a message box.
+        let _ = SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut before));
+        let known = GetVolumeInformationW(&root, None, Some(&mut id), None, None, None);
+        let _ = SetThreadErrorMode(before, None);
+        known.ok()?;
+    }
+    Some(id)
+}
+
 // ---- files ------------------------------------------------------------------
+
+/// Renames a file, on the disk itself. Fails if the name is taken.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVEFILE_WRITE_THROUGH) }
+        // The code of the Win32 error is in the lower half.
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+}
 
 pub type Version = [u16; 4];
 
@@ -388,6 +457,20 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 pub fn stamp() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// What clocks and calendars here showed at a certain moment.
+pub fn local(time: SystemTime) -> SYSTEMTIME {
+    /// From 1601, where Windows starts counting, to 1970.
+    const HEAD_START: Duration = Duration::from_secs(11_644_473_600);
+    let ticks = (time.duration_since(UNIX_EPOCH).unwrap_or_default() + HEAD_START).as_nanos() as u64 / 100;
+    let ticks = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut universal, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        let _ = FileTimeToSystemTime(&ticks, &mut universal);
+        let _ = SystemTimeToTzSpecificLocalTime(None, &universal, &mut local);
+    }
+    local
 }
 
 pub fn clock() -> String {

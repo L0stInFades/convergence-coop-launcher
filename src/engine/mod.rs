@@ -3,15 +3,19 @@
 pub mod baseline;
 pub mod config;
 pub mod erss;
+pub mod export;
 pub mod locate;
 pub mod ntfs;
 pub mod saves;
+pub mod sl2;
 pub mod steam;
 pub mod tree;
 pub mod vdf;
 pub mod win;
+pub mod zip;
 
 use std::{
+    borrow::Cow,
     ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
@@ -27,6 +31,7 @@ use windows::Win32::{Storage::FileSystem::FILE_SHARE_READ, System::Registry};
 use baseline::{Baseline, Depth, Flaw, Meter};
 use config::{Profile, Settings};
 use erss::{Download, Installed, Standing};
+use export::{Export, Place};
 use steam::{Game, Session};
 use tree::{Change, Tree};
 use win::Process;
@@ -105,6 +110,16 @@ pub enum Act {
     UseErss,
     /// Switch ERSS off, then launch.
     WithoutErss,
+    /// Export the saves to where they went last time.
+    Export,
+    /// Export them to this folder, and keep to it from then on.
+    ExportTo(PathBuf),
+    /// Ask where exports should go.
+    AskPlace,
+    /// Let the user point at that folder.
+    PickPlace,
+    /// Show a file in its folder.
+    Reveal(PathBuf),
     Leave,
 }
 
@@ -112,7 +127,7 @@ pub enum Act {
 pub struct Fault {
     pub title: String,
     pub body: String,
-    pub choices: Vec<(&'static str, Act)>,
+    pub choices: Vec<(Cow<'static, str>, Act)>,
 }
 
 impl Fault {
@@ -120,8 +135,8 @@ impl Fault {
         Self { title: title.into(), body: body.into(), choices: Vec::new() }
     }
 
-    pub fn choice(mut self, label: &'static str, act: Act) -> Self {
-        self.choices.push((label, act));
+    pub fn choice(mut self, label: impl Into<Cow<'static, str>>, act: Act) -> Self {
+        self.choices.push((label.into(), act));
         self
     }
 }
@@ -780,6 +795,25 @@ impl Host {
 
     pub fn shelf(&self) -> PathBuf {
         self.vault.join("saves")
+    }
+
+    /// Packs all saves into one archive at `place`, and keeps to that place.
+    /// The game may be running.
+    pub fn export(&self, place: &Place, meter: &Meter) -> Result<Export, export::Failure> {
+        let (started, live) = (Instant::now(), !(self.running)().is_empty());
+        let result = export::export(&self.saves, place, meter).map(|export| Export { live, ..export });
+        match &result {
+            Ok(Export { path, bytes, saves, .. }) => {
+                let (size, time) = (*bytes as f64 / 1e6, started.elapsed().as_secs_f32());
+                let place = path.display();
+                self.note(&format!("导出存档 {place}：{saves} 份，{size:.1} MB，用时 {time:.2} 秒"));
+                if let Err(e) = Place::new(folder_of(path)).remember(&self.vault) {
+                    self.note(&format!("  没能记住导出位置：{e}"));
+                }
+            }
+            Err(failure) => self.note(&format!("导出存档 {}：{failure:?}", place.dir.display())),
+        }
+        result
     }
 
     // ---- 5. inject ----------------------------------------------------------

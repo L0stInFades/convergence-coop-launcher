@@ -225,7 +225,7 @@ fn walk(root: &Path, dir: &str, found: &mut Vec<(String, u64)>) -> io::Result<()
 }
 
 /// Runs `work` over all items on several threads, each with its own read buffer.
-fn sweep<T: Sync, R: Send>(
+pub(super) fn sweep<T: Sync, R: Send>(
     items: &[T],
     stop: &AtomicBool,
     work: impl Fn(&T, &mut Vec<u8>) -> Option<R> + Sync,

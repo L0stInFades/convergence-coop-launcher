@@ -37,7 +37,9 @@ use windows::{
             HiDpi::GetDpiForWindow,
             Input::{
                 Ime::{HIMC, ImmAssociateContext},
-                KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY},
+                KeyboardAndMouse::{
+                    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_SPACE,
+                },
             },
             WindowsAndMessaging::*,
         },
@@ -273,11 +275,26 @@ extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam:
                 let (x, y) = to_dips(window, x, y);
                 push(Input::Press(x, y))
             }
-            WM_KEYDOWN => push(Input::Key(VIRTUAL_KEY(wparam.0 as u16))),
+            WM_KEYDOWN => {
+                let key = VIRTUAL_KEY(wparam.0 as u16);
+                // Holding a key down moves on and on, but it presses one button only.
+                let held = lparam.0 >> 30 & 1 == 1;
+                if held && [VK_RETURN, VK_SPACE, VK_ESCAPE].contains(&key) {
+                    LRESULT(0)
+                } else {
+                    push(Input::Key(key))
+                }
+            }
             WM_CHAR => match char::from_u32(wparam.0 as u32) {
                 Some(c) => push(Input::Char(c)),
                 None => LRESULT(0),
             },
+            WM_DEVICECHANGE => {
+                if [DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE].contains(&(wparam.0 as u32)) {
+                    push(Input::Drives);
+                }
+                DefWindowProcW(window, message, wparam, lparam)
+            }
             WM_ACTIVATE => {
                 push(Input::Focus(wparam.0 as u32 & 0xFFFF != WA_INACTIVE));
                 DefWindowProcW(window, message, wparam, lparam)

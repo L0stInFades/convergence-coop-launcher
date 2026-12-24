@@ -24,6 +24,7 @@ Compiled into the launcher, unmodified, under the license named here. Those that
 | [digest](https://github.com/RustCrypto/traits) | 0.10.7 | Apache-2.0 |
 | [generic-array](https://github.com/fizyk20/generic-array.git) | 0.14.7 | MIT |
 | [lzma-rust2](https://github.com/hasenbanck/lzma-rust2/) | 0.27.0 | Apache-2.0 |
+| [md-5](https://github.com/RustCrypto/hashes) | 0.10.6 | Apache-2.0 |
 | [miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) | 0.8.9 | Apache-2.0 |
 | [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust) | 0.30.0 | Apache-2.0 |
 | [sha2](https://github.com/RustCrypto/hashes) | 0.10.9 | Apache-2.0 |

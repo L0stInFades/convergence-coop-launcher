@@ -20,6 +20,7 @@ use convergence_coop_launcher::engine::{
     baseline::{Baseline, Meter},
     config::Profile,
     erss,
+    export::Place,
     steam::{self, Session},
     win,
 };
@@ -684,6 +685,25 @@ fn erss_in_the_games_folder_is_not_loaded_twice() {
     assert_eq!((run.end, run.erss), (End::Left, (None, false)));
 }
 
+/// Nobody has to stop playing first, and the game does not notice.
+fn saves_are_exported_in_the_middle_of_a_game() {
+    let bench = Bench::new();
+    fs::write(bench.save("ER0000.cnvco2"), b"BND4 my hero").unwrap();
+    let place = Place::new(bench.base.join("memory stick"));
+    let (export, end) = (RefCell::new(None), RefCell::new(End::Cancelled));
+    let request = Request { mode: Mode::Coop, waived: NONE };
+    bench.host.launch(request, &AtomicBool::new(false), &|event| match event {
+        Event::Entered { .. } => *export.borrow_mut() = bench.host.export(&place, &Meter::default()).ok(),
+        Event::Left => *end.borrow_mut() = End::Left,
+        Event::Fault(fault) => *end.borrow_mut() = End::Fault(fault),
+        _ => {}
+    });
+    let export = export.into_inner().expect("an archive");
+    assert_eq!((end.into_inner(), export.live, export.saves), (End::Left, true, 1));
+    assert!(export.path.is_file());
+    assert_eq!(Place::recall(&bench.host.vault), Some(place), "the next one goes there too");
+}
+
 fn cancelling_leaves_nothing_behind() {
     let bench = Bench::new();
     bench.act("half");
@@ -745,6 +765,7 @@ fn run_all() {
         a_crash_with_erss_offers_to_leave_it_out,
         an_erss_that_vanished_is_asked_about,
         erss_in_the_games_folder_is_not_loaded_twice,
+        saves_are_exported_in_the_middle_of_a_game,
         cancelling_leaves_nothing_behind,
     ];
     let mut failed = 0;

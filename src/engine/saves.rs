@@ -7,10 +7,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use super::win;
-
-/// Every PC save starts with this archive header.
-const MAGIC: &[u8] = b"BND4";
+use super::{sl2::MAGIC, win};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Kept {

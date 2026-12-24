@@ -1,6 +1,7 @@
 //! What the launcher shows, and how it reacts.
 
 use std::{
+    borrow::Cow,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -20,6 +21,7 @@ use windows::{
         Graphics::Gdi::ScreenToClient,
         UI::{
             Input::KeyboardAndMouse::*,
+            Shell::FOLDERID_Desktop,
             WindowsAndMessaging::{
                 DestroyWindow, GetClientRect, GetCursorPos, IsIconic, PostMessageW, SW_MINIMIZE, SW_RESTORE,
                 ShowWindow, WM_APP,
@@ -40,6 +42,7 @@ use crate::engine::{
     baseline::{Baseline, Depth, Meter},
     config::{Settings, password_char},
     erss::{self, Download, Installed, Standing},
+    export::{Export, Failure, Place},
     locate::{self, Places},
     steam::{self, Session},
     win,
@@ -68,13 +71,15 @@ const CYAN: Ink = Ink::hex(0x86D3DF);
 const EMBER: Ink = Ink::hex(0xE8875C);
 const NIGHT: Ink = Ink::hex(0x02040A);
 
-const MENU: [(&str, &str); 5] = [
+const MENU: [(&str, &str); 6] = [
     ("踏入交界地", "法魂 · 无缝联机，与填了同一密码的朋友同行"),
     ("独自启程", "法魂 · 单人，存档与联机分开"),
+    ("导出存档", "把全部角色收进一个压缩包，带走或者留底"),
     ("设置", "联机密码与规则、画面增强，以及法魂的位置"),
     ("校验文件", "逐字节核对全部 mod 文件"),
     ("离开", "关闭启动器"),
 ];
+const EXPORT: usize = 2;
 
 const SWITCHES: [(&str, &str, &str); 3] = [
     ("allow_invaders", "允许入侵", "陌生玩家可以不请自来，闯进你的世界与你交战"),
@@ -89,6 +94,9 @@ const MORE: usize = 6;
 const DONE: usize = 7;
 const PASSWORD_LIMIT: usize = 64;
 
+/// As many characters of an export as there is room for.
+const ROSTER: usize = 6;
+
 const PLAYING: [&str; 2] = ["切换到游戏", "关闭启动器"];
 
 pub enum Input {
@@ -98,6 +106,8 @@ pub enum Input {
     Press(f32, f32),
     Leave,
     Focus(bool),
+    /// A drive was plugged in or taken away.
+    Drives,
     Close,
 }
 
@@ -122,6 +132,10 @@ enum Report {
     Trusted(io::Result<()>),
     /// ERSS has been unpacked and switched on.
     Installed(io::Result<Installed>),
+    /// What came of an export to this place.
+    Exported(Place, std::result::Result<Export, Failure>),
+    /// The drive an export was waiting for is there.
+    Reachable,
 }
 
 /// Hands results from worker threads to the window's thread.
@@ -152,6 +166,8 @@ enum Unit {
     #[default]
     Bytes,
     Files,
+    /// Gone in a moment. Where they go says more than how many there are.
+    Saves,
 }
 
 #[derive(Default)]
@@ -164,9 +180,17 @@ struct Busy {
     unit: Unit,
 }
 
+/// What an export holds, and what it is called.
+struct Ledger {
+    /// Name, level, time played, and way of playing of each character.
+    rows: Vec<[String; 4]>,
+    file: String,
+}
+
 struct Notice {
     fault: Fault,
     grim: bool,
+    ledger: Option<Ledger>,
     /// Height of the wrapped body, known once it has been drawn.
     body: f32,
 }
@@ -198,6 +222,8 @@ impl Slot {
 #[derive(Default)]
 struct Motion {
     time: f32,
+    /// Seconds since the current view came up.
+    age: f32,
     flow: f32,
     reveal: f32,
     surge: f32,
@@ -238,6 +264,8 @@ pub struct App {
     arrived: Option<Option<Title>>,
 
     view: View,
+    /// When this view came up.
+    shown: Instant,
     cursor: usize,
     menu_cursor: usize,
     glance: Option<Glance>,
@@ -245,6 +273,10 @@ pub struct App {
     notice: Notice,
     form: Form,
     task: Task,
+    /// Where exports go, once that is settled.
+    place: Option<Place>,
+    /// An export that is done, while the light is still on its way.
+    done: Option<Export>,
     /// Process id of the game this launcher started.
     game: Option<u32>,
     /// What became of ERSS there.
@@ -264,6 +296,8 @@ impl App {
         let (sender, inbox) = channel();
         let places = Places::of_this_machine(engine::vault(), engine::me3_logs());
         let mut app = Self {
+            place: Place::recall(&places.vault),
+            done: None,
             window,
             refresh,
             places: Arc::new(places),
@@ -277,11 +311,12 @@ impl App {
             loading: false,
             arrived: None,
             view: View::Menu,
+            shown: Instant::now(),
             cursor: 0,
             menu_cursor: 0,
             glance: None,
             busy: Busy::default(),
-            notice: Notice { fault: Fault::new("", ""), grim: false, body: 0.0 },
+            notice: Notice { fault: Fault::new("", ""), grim: false, ledger: None, body: 0.0 },
             form: Form::default(),
             task: Task::Audit,
             game: None,
@@ -335,6 +370,12 @@ impl App {
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
         self.advance(dt);
+        // An export takes less time than the light, which gets to finish.
+        if self.motion.progress > 0.97
+            && let Some(export) = self.done.take()
+        {
+            self.exported(export);
+        }
         match self.render(width, height) {
             Ok(visible) => {
                 self.failures = 0;
@@ -526,11 +567,6 @@ impl App {
         self.tell(fault, false);
     }
 
-    /// Whether the message on screen is waiting for a download of ERSS.
-    fn awaits_erss(&self) -> bool {
-        self.view == View::Notice && self.notice.fault.choices.iter().any(|(_, act)| *act == Act::PickErss)
-    }
-
     /// `current` is the older copy that is already there, if any.
     fn offer_erss(&mut self, download: Download, current: Option<Installed>) {
         let title = format!("找到了 {}", erss::label(download.version));
@@ -576,6 +612,105 @@ impl App {
         });
     }
 
+    // ---- exporting the saves ------------------------------------------------
+
+    /// Asks once where to, and nothing after that: an export harms no one.
+    fn export(&mut self) {
+        match self.place.clone() {
+            Some(place) => self.export_to(place),
+            None => self.tell(where_to(), false),
+        }
+    }
+
+    fn export_to(&mut self, place: Place) {
+        let Some(host) = self.host.clone() else { return };
+        let detail = format!("存到 {}", place.dir.display());
+        self.begin("正在导出存档", Unit::Saves, move |meter, mail| {
+            let result = host.export(&place, &meter);
+            mail.send(Report::Exported(place, result));
+        });
+        self.busy.detail = detail;
+    }
+
+    fn pick_place(&mut self) {
+        if let Some(dir) = win::pick(self.window, "选择存放压缩包的文件夹", None) {
+            self.export_to(Place::new(dir));
+        }
+    }
+
+    fn exported(&mut self, export: Export) {
+        if self.leaving {
+            return self.close();
+        }
+        self.place = Place::recall(&self.places.vault);
+        let Export { path, bytes, saves, heroes, damaged, unplug, live } = export;
+        let folder = path.parent().unwrap_or(&path).display();
+        let size = bytes as f64 / 1e6;
+        let unplug = if unplug { "，可以拔出 U 盘了" } else { "" };
+        let mut body = format!("{folder}\n{saves} 份存档，{size:.1} MB，已从盘上读回核对{unplug}");
+        if live {
+            body += "\n游戏还开着，这是它最近一次自动存下的进度";
+        }
+        if !damaged.is_empty() {
+            body += &format!("\n{} 没有通过游戏自己的校验，已照原样放入", damaged.join("、"));
+        }
+        if heroes.len() > ROSTER {
+            body += &format!("\n里面还有 {} 个角色", heroes.len() - ROSTER);
+        }
+        let rows = heroes.into_iter().take(ROSTER);
+        let rows = rows.map(|hero| [hero.name, format!("等级 {}", hero.level), hero.played, hero.world]);
+        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let ledger = Ledger { rows: rows.collect(), file };
+        let fault = Fault::new("存档已导出", body)
+            .choice("打开文件夹", Act::Reveal(path))
+            .choice("换个位置", Act::AskPlace)
+            .choice("返回", Act::Back);
+        self.tell(fault, false);
+        self.notice.ledger = Some(ledger);
+        self.motion.flash = 1.0;
+    }
+
+    fn not_exported(&mut self, place: Place, failure: Failure) {
+        let grim = matches!(failure, Failure::Io(_));
+        if matches!(failure, Failure::Away) {
+            // Even if it was only just chosen, this is what to wait for.
+            self.place = Some(place.clone());
+        }
+        let dir = place.dir.display();
+        let fault = match failure {
+            Failure::Cancelled => return self.show_menu(),
+            Failure::Nothing => Fault::new("还没有存档", "进一次游戏，创建角色之后，这里才有东西可以导出。"),
+            Failure::Away => {
+                Fault::new("存放的磁盘不在", format!("{dir}\n插上它就会自动开始，也可以换个位置。"))
+                    .choice("重试", Act::Export)
+                    .choice("换个位置", Act::AskPlace)
+            }
+            Failure::Io(e) => Fault::new("存档没能导出", format!("{dir}\n{}", win::reason(&e)))
+                .choice("重试", Act::ExportTo(place.dir))
+                .choice("换个位置", Act::AskPlace),
+        };
+        self.tell(fault.choice("返回", Act::Back), grim);
+    }
+
+    /// Keeps up with drives that come and go.
+    fn look_at_drives(&mut self) {
+        if self.offers(&Act::PickPlace) {
+            let fault = where_to();
+            if fault != self.notice.fault {
+                self.tell(fault, false);
+            }
+        } else if self.offers(&Act::Export)
+            && let Some(place) = self.place.clone()
+        {
+            let mail = self.mail.clone();
+            thread::spawn(move || {
+                if place.find().is_some() {
+                    mail.send(Report::Reachable);
+                }
+            });
+        }
+    }
+
     // ---- navigation ---------------------------------------------------------
 
     fn show(&mut self, view: View) {
@@ -583,7 +718,9 @@ impl App {
             self.menu_cursor = self.cursor;
         }
         self.view = view;
+        self.shown = Instant::now();
         self.cursor = if view == View::Menu { self.menu_cursor } else { 0 };
+        self.motion.age = 0.0;
         self.motion.band_on = 0.0;
         self.motion.lit = Default::default();
         let slot = self.slot(view, self.cursor);
@@ -591,8 +728,13 @@ impl App {
     }
 
     fn tell(&mut self, fault: Fault, grim: bool) {
-        self.notice = Notice { fault, grim, body: 48.0 };
+        self.notice = Notice { fault, grim, ledger: None, body: 48.0 };
         self.show(View::Notice);
+    }
+
+    /// Whether there is a message on screen with a button for this.
+    fn offers(&self, act: &Act) -> bool {
+        self.view == View::Notice && self.notice.fault.choices.iter().any(|(_, offered)| offered == act)
     }
 
     fn slots(&self) -> usize {
@@ -608,8 +750,8 @@ impl App {
     fn slot(&self, view: View, index: usize) -> Slot {
         let i = index as f32;
         match view {
-            View::Menu if index == 0 => Slot { x: X, y: 556.0, half: (230.0, 20.0) },
-            View::Menu => Slot { x: X, y: 566.0 + i * 34.0, half: (180.0, 15.0) },
+            View::Menu if index == 0 => Slot { x: X, y: 540.0, half: (230.0, 20.0) },
+            View::Menu => Slot { x: X, y: 550.0 + i * 32.0, half: (180.0, 14.0) },
             View::Busy => Slot { x: X, y: 672.0, half: (120.0, 15.0) },
             View::Playing => Slot { x: X, y: 640.0 + i * 36.0, half: (180.0, 15.0) },
             View::Notice => {
@@ -625,10 +767,17 @@ impl App {
         }
     }
 
-    /// Top and bottom of the message panel, which hangs just below the logo.
+    /// Top and bottom of the message panel. It hangs just below the logo, or
+    /// covers it if there is a lot to say.
     fn notice_box(&self) -> (f32, f32) {
         const TOP: f32 = 296.0;
-        (TOP, TOP + 92.0 + self.notice.body + 98.0)
+        let height = 92.0 + self.ledger_height() + self.notice.body + 98.0;
+        let top = if TOP + height < SIZE.1 - 24.0 { TOP } else { FORM_TOP };
+        (top, top + height)
+    }
+
+    fn ledger_height(&self) -> f32 {
+        self.notice.ledger.as_ref().map_or(0.0, |ledger| 60.0 + ledger.rows.len() as f32 * ROW)
     }
 
     fn handle(&mut self, input: Input) {
@@ -641,12 +790,13 @@ impl App {
                 }
                 // Back from the browser, perhaps.
                 if on
-                    && self.awaits_erss()
+                    && self.offers(&Act::PickErss)
                     && let Some(download) = self.erss_download()
                 {
                     self.offer_erss(download, None);
                 }
             }
+            Input::Drives => self.look_at_drives(),
             Input::Leave => self.pointer = None,
             Input::Move(x, y) => {
                 self.pointer = Some((x, y));
@@ -718,7 +868,7 @@ impl App {
             VK_SPACE if !typing => self.choose(),
             VK_ESCAPE => match self.view {
                 View::Menu => self.cursor = MENU.len() - 1,
-                View::Busy => self.choose(),
+                View::Busy => self.halt(),
                 View::Notice => self.act(Act::Back),
                 View::Form => _ = self.close_form(),
                 View::Playing => {}
@@ -727,17 +877,24 @@ impl App {
         }
     }
 
+    fn halt(&mut self) {
+        self.busy.detail = "正在停下…".into();
+        self.busy.meter.stop.store(true, Relaxed);
+    }
+
     fn choose(&mut self) {
+        // The second half of a double click was not meant for this view.
+        if self.shown.elapsed() < Duration::from_millis(300) {
+            return;
+        }
         match (self.view, self.cursor) {
             (View::Menu, 0) => self.launch(fresh(Mode::Coop)),
             (View::Menu, 1) => self.launch(fresh(Mode::Solo)),
-            (View::Menu, 2) => self.open_form(),
-            (View::Menu, 3) => self.audit(),
+            (View::Menu, EXPORT) => self.export(),
+            (View::Menu, 3) => self.open_form(),
+            (View::Menu, 4) => self.audit(),
             (View::Menu, _) => self.leave(),
-            (View::Busy, _) => {
-                self.busy.detail = "正在停下…".into();
-                self.busy.meter.stop.store(true, Relaxed);
-            }
+            (View::Busy, _) => self.halt(),
             (View::Notice, index) => {
                 if let Some((_, act)) = self.notice.fault.choices.get(index) {
                     self.act(act.clone());
@@ -809,6 +966,11 @@ impl App {
                     self.repeat();
                 }
             }
+            Act::Export => self.export(),
+            Act::ExportTo(dir) => self.export_to(Place::new(dir)),
+            Act::AskPlace => self.tell(where_to(), false),
+            Act::PickPlace => self.pick_place(),
+            Act::Reveal(file) => win::reveal(file),
             Act::Settings => self.open_form(),
             Act::Open(path) => win::shell_open(&path),
             Act::Focus(pid) => {
@@ -946,7 +1108,11 @@ impl App {
             Report::Title(..) => {}
             Report::Glance(glance) => self.glance = Some(glance),
             Report::Chain(event) => self.chain(event),
-            Report::Found(_) | Report::Fine(_) | Report::Trusted(_) | Report::Installed(_)
+            Report::Found(_)
+            | Report::Fine(_)
+            | Report::Trusted(_)
+            | Report::Installed(_)
+            | Report::Exported(..)
                 if self.leaving =>
             {
                 self.close();
@@ -975,6 +1141,13 @@ impl App {
                     .choice("重试", Act::FindErss)
                     .choice("返回", Act::Settings);
                 self.tell(fault, true);
+            }
+            Report::Exported(_, Ok(export)) => self.done = Some(export),
+            Report::Exported(place, Err(failure)) => self.not_exported(place, failure),
+            Report::Reachable => {
+                if self.offers(&Act::Export) {
+                    self.export();
+                }
             }
         }
     }
@@ -1146,11 +1319,13 @@ impl App {
                 let waited = since.map_or(0.0, |at| at.elapsed().as_secs_f32());
                 (*stage as usize as f32 + 0.5 + 0.42 * (1.0 - (-waited / 7.0).exp())) / 6.0
             }
+            (None, _) if self.done.is_some() => 1.0,
             (None, _) => {
                 let total = self.busy.meter.total.load(Relaxed).max(1);
-                self.busy.meter.done.load(Relaxed) as f32 / total as f32
+                (self.busy.meter.done.load(Relaxed) as f32 / total as f32).min(1.0)
             }
         };
+        let haste = if self.done.is_some() { 12.0 } else { 5.0 };
         let panel = match view {
             View::Form => Some((FORM_TOP, FORM_BOTTOM)),
             View::Notice => Some(self.notice_box()),
@@ -1160,17 +1335,19 @@ impl App {
 
         let m = &mut self.motion;
         m.time += dt;
+        m.age += dt;
         m.flow += dt * (1.0 + 3.0 * m.surge);
         let (light, pace) = if self.loading { (0.0, 6.0) } else { (1.0, 2.4) };
         ease(&mut m.reveal, light, pace, dt);
         let surge = match view {
             View::Busy if launching => 0.45 + 0.55 * m.progress,
+            View::Busy if self.busy.unit == Unit::Saves => 0.9,
             View::Busy => 0.25,
             View::Playing => 0.7,
             _ => 0.0,
         };
         ease(&mut m.surge, surge, 1.8, dt);
-        ease(&mut m.progress, progress, 5.0, dt);
+        ease(&mut m.progress, progress, haste, dt);
         let on = |yes: bool| yes as u8 as f32;
         ease(&mut m.track, on(matches!(view, View::Busy | View::Playing)), 4.0, dt);
         ease(&mut m.nodes, on(launching || view == View::Playing), 4.0, dt);
@@ -1295,7 +1472,14 @@ impl App {
             self.draw_choice(p, label, style, View::Menu, index, alpha);
         }
         let selected = if self.view == View::Menu { self.cursor } else { self.menu_cursor };
-        p.text(MENU[selected].1, &NOTE, X, STATUS, DIM.toward(GOLD, 0.35).fade(alpha));
+        let hint = match &self.place {
+            Some(place) if selected == EXPORT => {
+                let dir = shorten(p, &place.dir.to_string_lossy(), &NOTE, 300.0);
+                Cow::Owned(format!("全部角色收进一个压缩包，存到 {dir}"))
+            }
+            _ => Cow::Borrowed(MENU[selected].1),
+        };
+        p.text(&hint, &NOTE, X, STATUS, DIM.toward(GOLD, 0.35).fade(alpha));
 
         if let Some(glance) = &self.glance {
             let (light, words) = match glance.session {
@@ -1339,25 +1523,23 @@ impl App {
     fn draw_busy(&self, p: &Paint, alpha: f32) {
         p.halo(self.busy.heading, &HEADING, X, 572.0, 10.0, GOLD.fade(0.4 * alpha));
         p.text(self.busy.heading, &HEADING, X, 572.0, IVORY.fade(alpha));
-        let measured;
-        let detail = if self.busy.stage.is_none() && !self.busy.meter.stop.load(Relaxed) {
-            let (done, total) = (self.busy.meter.done.load(Relaxed), self.busy.meter.total.load(Relaxed));
-            let in_units = |unit: f64| (done as f64 / unit, total as f64 / unit);
-            measured = match self.busy.unit {
-                Unit::Bytes if total < 1_000_000_000 => {
-                    let (done, total) = in_units(1e6);
-                    format!("{done:.0} / {total:.0} MB")
-                }
-                Unit::Bytes => {
-                    let (done, total) = in_units(1e9);
-                    format!("{done:.1} / {total:.1} GB")
-                }
-                Unit::Files => format!("不翻文件夹，向磁盘抽样打听 · 已问过 {done} 个文件"),
-            };
-            &measured
-        } else {
-            &self.busy.detail
+        let Busy { stage, meter, unit, .. } = &self.busy;
+        let (done, total) = (meter.done.load(Relaxed), meter.total.load(Relaxed));
+        let in_units = |size: f64| (done as f64 / size, total as f64 / size);
+        let measured = match unit {
+            _ if stage.is_some() || meter.stop.load(Relaxed) => None,
+            Unit::Bytes if total < 1_000_000_000 => {
+                let (done, total) = in_units(1e6);
+                Some(format!("{done:.0} / {total:.0} MB"))
+            }
+            Unit::Bytes => {
+                let (done, total) = in_units(1e9);
+                Some(format!("{done:.1} / {total:.1} GB"))
+            }
+            Unit::Files => Some(format!("不翻文件夹，向磁盘抽样打听 · 已问过 {done} 个文件")),
+            Unit::Saves => None,
         };
+        let detail = measured.as_deref().unwrap_or(&self.busy.detail);
         p.text(detail, &BODY, X, 608.0, DIM.fade(alpha));
         self.draw_choice(p, "取消", &ITEM, View::Busy, 0, alpha);
     }
@@ -1391,10 +1573,54 @@ impl App {
         let (top, bottom) = self.notice_box();
         let tone = if *grim { Tone::Ember } else { Tone::Gold };
         self.draw_frame(p, &fault.title, tone, (top, bottom), alpha);
-        p.paragraph(&fault.body, &BODY, NOTICE_WIDTH, X, top + 86.0, IVORY.toward(DIM, 0.45).fade(alpha));
+        let mut told = alpha;
+        if let Some(ledger) = &self.notice.ledger {
+            // After the last of the characters.
+            told *= self.inscribed(ledger.rows.len(), 0);
+            self.draw_ledger(p, ledger, top, alpha, told);
+        }
+        let body = top + 86.0 + self.ledger_height();
+        p.paragraph(&fault.body, &BODY, NOTICE_WIDTH, X, body, IVORY.toward(DIM, 0.45).fade(told));
         for (index, (label, _)) in fault.choices.iter().enumerate() {
             self.draw_choice(p, label, &LABEL, View::Notice, index, alpha);
         }
+    }
+
+    /// Seconds since it was this word's turn to be written.
+    fn turn(&self, row: usize, column: usize) -> f32 {
+        self.motion.age - 0.15 - 0.09 * row as f32 - 0.05 * column as f32
+    }
+
+    /// How much of it can be seen by now.
+    fn inscribed(&self, row: usize, column: usize) -> f32 {
+        let t = (self.turn(row, column) / 0.35).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The characters in an export, written one after another in gold that
+    /// cools down to ivory. `told` is for what comes after them.
+    fn draw_ledger(&self, p: &Paint, ledger: &Ledger, top: f32, alpha: f32, told: f32) {
+        p.text("MEMORY OF GRACE", &CAPS, X, top + 76.0, DIM.fade(0.8 * alpha));
+        let columns = [
+            (LABEL.align(Align::Left), X - 250.0),
+            (BODY.align(Align::Right), X + 30.0),
+            (BODY.align(Align::Right), X + 125.0),
+            (NOTE.align(Align::Right), X + 250.0),
+        ];
+        for (row, words) in ledger.rows.iter().enumerate() {
+            let y = top + 114.0 + row as f32 * ROW;
+            // What was played last stands out.
+            let rest = if row == 0 { IVORY } else { DIM.toward(IVORY, 0.25) };
+            for (column, (text, (style, x))) in words.iter().zip(&columns).enumerate() {
+                let shown = self.inscribed(row, column);
+                let heat = shown * (-2.0 * self.turn(row, column)).exp();
+                p.halo(text, style, *x, y, 7.0, GOLD.fade(0.9 * heat * alpha));
+                p.text(text, style, *x, y, rest.toward(GOLD, heat).fade(shown * alpha));
+            }
+        }
+        let end = top + 86.0 + self.ledger_height();
+        p.rule(X, end - 38.0, 220.0, Tone::Gold, 0.3 * told);
+        p.text(&ledger.file, &BODY, X, end - 12.0, GOLD.fade(told));
     }
 
     fn draw_form(&self, p: &Paint, alpha: f32) {
@@ -1533,6 +1759,8 @@ const STATUS: f32 = 742.0;
 const FORM_TOP: f32 = 156.0;
 const FORM_BOTTOM: f32 = 650.0;
 const NOTICE_WIDTH: f32 = 560.0;
+/// Height of a line with a character.
+const ROW: f32 = 31.0;
 /// Centres of the minimise and close buttons.
 const CAPTION: [(f32, f32); 2] = [(1200.0, 28.0), (1246.0, 28.0)];
 
@@ -1560,6 +1788,20 @@ fn arc(x: f32) -> f32 {
 
 fn fresh(mode: Mode) -> Request {
     Request { mode, waived: Waived::default() }
+}
+
+/// Asks where exports should go, starting with the likeliest answers.
+fn where_to() -> Fault {
+    let body = "选一次就会记住，以后按一下就导出。\nU 盘换了盘符也认得。";
+    let mut fault = Fault::new("存到哪里", body);
+    if let Some(stick) = win::sticks().into_iter().next() {
+        let label = format!("U 盘 {}", stick.to_string_lossy().trim_end_matches('\\'));
+        fault = fault.choice(label, Act::ExportTo(stick));
+    }
+    if let Some(desktop) = win::known_folder(&FOLDERID_Desktop) {
+        fault = fault.choice("桌面", Act::ExportTo(desktop));
+    }
+    fault.choice("选择文件夹", Act::PickPlace).choice("返回", Act::Back)
 }
 
 /// Cuts the middle out of a path that does not fit; its ends say the most.

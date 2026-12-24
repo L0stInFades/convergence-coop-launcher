@@ -1,6 +1,6 @@
 [package]
 name = "convergence-coop-launcher"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "联机法魂二合一 Launcher：一键启动《艾尔登法环》The Convergence + Seamless Co-op"
 license = "MIT"
@@ -9,6 +9,8 @@ publish = false
 build = "build.rs"
 
 [dependencies]
+crc32fast = "1.5"
+md-5 = "0.10.6"
 miniz_oxide = "0.8.9"
 sevenz-rust2 = { version = "0.30", default-features = false }
 sha2 = "0.10.9"
@@ -45,6 +47,7 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
